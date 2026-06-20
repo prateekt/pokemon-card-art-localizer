@@ -82,6 +82,14 @@ class CatalogStore:
                 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
                 CREATE INDEX IF NOT EXISTS idx_cards_set_name ON cards(set_name);
                 CREATE INDEX IF NOT EXISTS idx_vision_results_status ON vision_results(status);
+                CREATE TABLE IF NOT EXISTS gemini_file_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    image_path TEXT NOT NULL,
+                    file_uri TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_gemini_file_cache_path ON gemini_file_cache(image_path);
                 """
             )
 
@@ -222,9 +230,14 @@ class CatalogStore:
         query = """
             SELECT c.* FROM cards c
             LEFT JOIN vision_results v ON v.card_id = c.id AND v.status = 'done'
-            WHERE c.status = ? AND c.image_path IS NOT NULL AND v.card_id IS NULL
+            WHERE c.image_path IS NOT NULL
+              AND v.card_id IS NULL
+              AND c.status IN (?, ?)
         """
-        params: list[Any] = [CardStatus.IMAGE_DOWNLOADED.value]
+        params: list[Any] = [
+            CardStatus.IMAGE_DOWNLOADED.value,
+            CardStatus.BATCHED.value,
+        ]
         if set_name:
             query += " AND c.set_name = ?"
             params.append(set_name)
@@ -334,6 +347,100 @@ class CatalogStore:
                 VALUES (?, ?, ?, ?)
                 """,
                 (job_type, job_ref, status, json.dumps(metadata)),
+            )
+
+    def get_gemini_file_cache(self, cache_key: str) -> dict[str, str] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT file_uri, mime_type, image_path FROM gemini_file_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "file_uri": row["file_uri"],
+            "mime_type": row["mime_type"],
+            "image_path": row["image_path"],
+        }
+
+    def save_gemini_file_cache(
+        self, cache_key: str, image_path: str, file_uri: str, mime_type: str
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gemini_file_cache (cache_key, image_path, file_uri, mime_type, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    image_path=excluded.image_path,
+                    file_uri=excluded.file_uri,
+                    mime_type=excluded.mime_type,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (cache_key, image_path, file_uri, mime_type),
+            )
+
+    def reset_orphan_batched_cards(self) -> int:
+        """Return BATCHED cards without vision results to IMAGE_DOWNLOADED."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE status = ?
+                  AND id NOT IN (
+                    SELECT card_id FROM vision_results WHERE status = 'done'
+                  )
+                """,
+                (CardStatus.IMAGE_DOWNLOADED.value, CardStatus.BATCHED.value),
+            )
+            return cur.rowcount
+
+    def reset_cards_to_pending(self, card_ids: list[str]) -> int:
+        if not card_ids:
+            return 0
+        placeholders = ",".join("?" for _ in card_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id IN ({placeholders})
+                  AND id NOT IN (
+                    SELECT card_id FROM vision_results WHERE status = 'done'
+                  )
+                """,
+                [CardStatus.IMAGE_DOWNLOADED.value, *card_ids],
+            )
+            return cur.rowcount
+
+    def get_incomplete_batch_jobs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT job_ref, status, metadata_json, created_at
+                FROM job_runs
+                WHERE job_type = 'gemini_batch'
+                  AND status NOT IN ('JOB_STATE_SUCCEEDED', 'JOB_STATE_FAILED', 'JOB_STATE_CANCELLED')
+                ORDER BY id DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "job_ref": row["job_ref"],
+                "status": row["status"],
+                "metadata": json.loads(row["metadata_json"] or "{}"),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def update_cards_status(self, card_ids: list[str], status: CardStatus) -> None:
+        if not card_ids:
+            return
+        placeholders = ",".join("?" for _ in card_ids)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+                [status.value, *card_ids],
             )
 
     @staticmethod

@@ -33,6 +33,9 @@ dev-mode-dirs = ["src"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/pokemon_card_localizer"]
 
+[tool.hatch.build.targets.wheel.sources]
+"src/pokemon_card_localizer" = "pokemon_card_localizer"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

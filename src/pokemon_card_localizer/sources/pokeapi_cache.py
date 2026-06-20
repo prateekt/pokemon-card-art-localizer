@@ -147,14 +147,17 @@ class PokeAPICache:
             existing = json.loads(self.species_path.read_text())
 
         ids = pokedex_ids or list(range(1, 1026))
-        for pid in ids:
+        pending = [pid for pid in ids if force or str(pid) not in existing]
+        if not pending:
+            self._species = existing
+            return existing
+
+        def fetch_one(pid: int) -> tuple[str, dict[str, Any] | None]:
             key = str(pid)
-            if key in existing and not force:
-                continue
             try:
                 species = self._get(f"pokemon-species/{pid}")
             except requests.RequestException:
-                continue
+                return key, None
             habitat = None
             if species.get("habitat"):
                 habitat = species["habitat"].get("name")
@@ -169,12 +172,20 @@ class PokeAPICache:
                         entries.append(text)
                     if len(entries) >= 3:
                         break
-            existing[key] = {
+            return key, {
                 "name": species.get("name"),
                 "habitat": habitat,
                 "generation": generation,
                 "pokedex_entries": entries[:3],
             }
+
+        from pokemon_card_localizer.config import POKEAPI_WORKERS
+
+        workers = min(POKEAPI_WORKERS, max(1, len(pending)))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for key, payload in executor.map(fetch_one, pending):
+                if payload:
+                    existing[key] = payload
 
         self.species_path.write_text(json.dumps(existing, indent=2))
         self._species = existing

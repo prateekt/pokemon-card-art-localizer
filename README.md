@@ -30,9 +30,14 @@ pokemon-localizer reference
 # Pilot annotation on 50 cards (realtime Gemini)
 pokemon-localizer annotate --pilot 50
 
-# Batch annotation (recommended for full catalog)
-pokemon-localizer annotate --batch
+# Batch annotation (recommended for full catalog; chunked + file references)
+pokemon-localizer annotate --batch --wait
+pokemon-localizer annotate --batch --wait --chunk-size 200
+pokemon-localizer annotate --resume          # recover in-flight batch jobs
 pokemon-localizer annotate --job-name batches/... --wait
+
+# Full English catalog end-to-end (ingest → reference → batch → merge → export)
+pokemon-localizer run --all-english --batch
 
 # Merge vision + reference signals and export
 pokemon-localizer merge
@@ -57,8 +62,18 @@ data/
   output/
     annotations.parquet
     annotations.jsonl
+    map_ready.parquet
+    batch_requests_0000.jsonl   # compact JSONL (file_uri refs, not base64)
     needs_review.csv
 ```
+
+## Scalability
+
+- **Image disk cache** — skips re-download when files exist under `data/card_images/`; complete sets skip ingest entirely.
+- **Gemini File API cache** — uploaded image URIs stored in SQLite; batch rebuilds reuse uploads instead of re-encoding base64.
+- **Chunked batch jobs** — default 200 cards/job (`BATCH_CHUNK_SIZE`); JSONL drops from ~150 MB to ~1 MB per chunk.
+- **Parallel workers** — image download, PokeAPI reference fetch, batch context build, and Gemini uploads are all configurable via `.env`.
+- **Recovery** — `annotate --resume` polls in-flight jobs; orphan `BATCHED` cards reset automatically before new submissions.
 
 ## Architecture
 
