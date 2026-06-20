@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from pokemon_card_localizer.config import DB_PATH, ensure_data_dirs
+from pokemon_card_localizer.models import CardRecord, CardStatus
+from pokemon_card_localizer.sources.ptcgsdk_helpers import card_from_sdk
+
+
+class CatalogStore:
+    def __init__(self, db_path: Path = DB_PATH) -> None:
+        ensure_data_dirs()
+        self.db_path = db_path
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sets (
+                    set_id TEXT PRIMARY KEY,
+                    set_name TEXT NOT NULL,
+                    set_series TEXT,
+                    ingest_complete INTEGER DEFAULT 0,
+                    images_complete INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS cards (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    number TEXT,
+                    set_id TEXT NOT NULL,
+                    set_name TEXT NOT NULL,
+                    set_series TEXT,
+                    artist TEXT,
+                    rarity TEXT,
+                    supertype TEXT,
+                    subtypes_json TEXT,
+                    pokedex_json TEXT,
+                    flavor_text TEXT,
+                    image_large_url TEXT,
+                    image_small_url TEXT,
+                    image_path TEXT,
+                    status TEXT DEFAULT 'pending',
+                    card_json TEXT,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS download_queue (
+                    card_id TEXT PRIMARY KEY,
+                    attempts INTEGER DEFAULT 0,
+                    last_error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS vision_results (
+                    card_id TEXT PRIMARY KEY,
+                    raw_response TEXT,
+                    annotation_json TEXT,
+                    status TEXT,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS merged_annotations (
+                    card_id TEXT PRIMARY KEY,
+                    annotation_json TEXT,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS job_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_type TEXT,
+                    job_ref TEXT,
+                    status TEXT,
+                    metadata_json TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status);
+                CREATE INDEX IF NOT EXISTS idx_cards_set_name ON cards(set_name);
+                CREATE INDEX IF NOT EXISTS idx_vision_results_status ON vision_results(status);
+                """
+            )
+
+    def upsert_set(self, set_id: str, set_name: str, set_series: str | None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sets (set_id, set_name, set_series)
+                VALUES (?, ?, ?)
+                ON CONFLICT(set_id) DO UPDATE SET
+                    set_name=excluded.set_name,
+                    set_series=excluded.set_series
+                """,
+                (set_id, set_name, set_series),
+            )
+
+    def mark_set_ingest_complete(self, set_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sets SET ingest_complete = 1 WHERE set_id = ?",
+                (set_id,),
+            )
+
+    def mark_set_images_complete(self, set_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sets SET images_complete = 1 WHERE set_id = ?",
+                (set_id,),
+            )
+
+    def is_set_complete(self, set_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT ingest_complete, images_complete FROM sets WHERE set_id = ?",
+                (set_id,),
+            ).fetchone()
+            return bool(row and row["ingest_complete"] and row["images_complete"])
+
+    def upsert_card(self, record: CardRecord) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO cards (
+                    id, name, number, set_id, set_name, set_series,
+                    artist, rarity, supertype, subtypes_json, pokedex_json,
+                    flavor_text, image_large_url, image_small_url, image_path,
+                    status, card_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    number=excluded.number,
+                    set_id=excluded.set_id,
+                    set_name=excluded.set_name,
+                    set_series=excluded.set_series,
+                    artist=excluded.artist,
+                    rarity=excluded.rarity,
+                    supertype=excluded.supertype,
+                    subtypes_json=excluded.subtypes_json,
+                    pokedex_json=excluded.pokedex_json,
+                    flavor_text=excluded.flavor_text,
+                    image_large_url=excluded.image_large_url,
+                    image_small_url=excluded.image_small_url,
+                    image_path=excluded.image_path,
+                    status=excluded.status,
+                    card_json=excluded.card_json,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (
+                    record.id,
+                    record.name,
+                    record.number,
+                    record.set_id,
+                    record.set_name,
+                    record.set_series,
+                    record.artist,
+                    record.rarity,
+                    record.supertype,
+                    json.dumps(record.subtypes),
+                    json.dumps(record.national_pokedex_numbers),
+                    record.flavor_text,
+                    record.image_large_url,
+                    record.image_small_url,
+                    record.image_path,
+                    record.status.value,
+                    json.dumps(record.card_json),
+                ),
+            )
+
+    def update_card_status(
+        self, card_id: str, status: CardStatus, image_path: str | None = None
+    ) -> None:
+        with self._connect() as conn:
+            if image_path:
+                conn.execute(
+                    "UPDATE cards SET status = ?, image_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (status.value, image_path, card_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (status.value, card_id),
+                )
+
+    def queue_download_failure(self, card_id: str, error: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO download_queue (card_id, attempts, last_error)
+                VALUES (?, 1, ?)
+                ON CONFLICT(card_id) DO UPDATE SET
+                    attempts = attempts + 1,
+                    last_error = excluded.last_error
+                """,
+                (card_id, error),
+            )
+
+    def get_vision_annotation(self, card_id: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT annotation_json FROM vision_results WHERE card_id = ? AND status = 'done'",
+                (card_id,),
+            ).fetchone()
+        return row["annotation_json"] if row else None
+
+    def has_successful_vision(self, card_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM vision_results WHERE card_id = ?",
+                (card_id,),
+            ).fetchone()
+        return bool(row and row["status"] == "done")
+
+    def get_cards_pending_annotation(
+        self,
+        set_name: str | None = None,
+        limit: int | None = None,
+    ) -> list[CardRecord]:
+        query = """
+            SELECT c.* FROM cards c
+            LEFT JOIN vision_results v ON v.card_id = c.id AND v.status = 'done'
+            WHERE c.status = ? AND c.image_path IS NOT NULL AND v.card_id IS NULL
+        """
+        params: list[Any] = [CardStatus.IMAGE_DOWNLOADED.value]
+        if set_name:
+            query += " AND c.set_name = ?"
+            params.append(set_name)
+        query += " ORDER BY c.set_name, c.number"
+        if limit:
+            query += f" LIMIT {int(limit)}"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    def get_cards(
+        self,
+        set_name: str | None = None,
+        status: CardStatus | None = None,
+        limit: int | None = None,
+    ) -> list[CardRecord]:
+        query = "SELECT * FROM cards WHERE 1=1"
+        params: list[Any] = []
+        if set_name:
+            query += " AND set_name = ?"
+            params.append(set_name)
+        if status:
+            query += " AND status = ?"
+            params.append(status.value)
+        query += " ORDER BY set_name, number"
+        if limit:
+            query += f" LIMIT {int(limit)}"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    def get_card(self, card_id: str) -> CardRecord | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        return self._row_to_record(row) if row else None
+
+    def count_cards(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c FROM cards").fetchone()
+        return int(row["c"])
+
+    def count_by_status(self) -> dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS c FROM cards GROUP BY status"
+            ).fetchall()
+        return {row["status"]: row["c"] for row in rows}
+
+    def save_vision_result(
+        self, card_id: str, raw_response: str, annotation_json: str, status: str
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO vision_results (card_id, raw_response, annotation_json, status, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(card_id) DO UPDATE SET
+                    raw_response=excluded.raw_response,
+                    annotation_json=excluded.annotation_json,
+                    status=excluded.status,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (card_id, raw_response, annotation_json, status),
+            )
+
+    def save_merged_annotation(self, card_id: str, annotation_json: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO merged_annotations (card_id, annotation_json, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(card_id) DO UPDATE SET
+                    annotation_json=excluded.annotation_json,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (card_id, annotation_json),
+            )
+
+    def get_merged_annotations(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM merged_annotations").fetchall()
+        results = []
+        for row in rows:
+            ann = json.loads(row["annotation_json"])
+            card = self.get_card(row["card_id"])
+            if card:
+                ann.update(
+                    {
+                        "card_id": card.id,
+                        "set_id": card.set_id,
+                        "number": card.number,
+                        "name": card.name,
+                        "artist": card.artist,
+                        "rarity": card.rarity,
+                        "pokedex_numbers": card.national_pokedex_numbers,
+                        "image_path": card.image_path,
+                    }
+                )
+            results.append(ann)
+        return results
+
+    def log_job(self, job_type: str, job_ref: str, status: str, metadata: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO job_runs (job_type, job_ref, status, metadata_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (job_type, job_ref, status, json.dumps(metadata)),
+            )
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> CardRecord:
+        return CardRecord(
+            id=row["id"],
+            name=row["name"],
+            number=row["number"],
+            set_id=row["set_id"],
+            set_name=row["set_name"],
+            set_series=row["set_series"],
+            artist=row["artist"],
+            rarity=row["rarity"],
+            supertype=row["supertype"],
+            subtypes=json.loads(row["subtypes_json"] or "[]"),
+            national_pokedex_numbers=json.loads(row["pokedex_json"] or "[]"),
+            flavor_text=row["flavor_text"],
+            image_large_url=row["image_large_url"],
+            image_small_url=row["image_small_url"],
+            image_path=row["image_path"],
+            status=CardStatus(row["status"]),
+            card_json=json.loads(row["card_json"] or "{}"),
+        )

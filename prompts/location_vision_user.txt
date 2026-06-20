@@ -1,0 +1,24 @@
+Analyze the attached Pokemon TCG card image and infer the in-game location depicted.
+
+Card context (JSON):
+{context_json}
+
+Important:
+- Respect set_region_prior as the default region for this card.
+- Use species_context[].game_encounters to compare art vs where this Pokemon appears in games.
+- Prefer named locations from encounters_in_set_region when art supports that biome.
+- Prefer generic locations (e.g. "Generic Kanto Forest") over "Unknown" when a biome is visible.
+- Do not pick cross-generation landmark names unless art clearly depicts them AND they appear in game_encounters for set_region_prior.
+
+Return structured JSON with:
+- card_id
+- primary_location_name (from location_candidates when possible; must be mappable)
+- primary_region (should usually equal set_region_prior)
+- location_category
+- confidence (0.0-1.0)
+- evidence_sources (subset of: art, flavor_text, habitat, set_theme, game_encounters)
+- visual_cues (short phrases describing visual evidence)
+- alternate_locations (at least 1 when is_abstract_background is false; up to 3)
+- is_abstract_background
+- reasoning (1-3 sentences)
+- game_comparison (alignment, closest_game_location, closest_game, note)
