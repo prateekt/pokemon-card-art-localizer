@@ -20,9 +20,10 @@ def test_region_mismatch_corrected():
     fixed, notes = correct_annotation(
         ann, "Kanto", locations, encounters_in_set_region=["Sea Route 19", "Route 12"]
     )
-    assert fixed.primary_location_name == "Generic Kanto Waters"
+    assert fixed.primary_location_name == "Sea Route 19"
     assert fixed.primary_region == "Kanto"
     assert any("region_mismatch" in n or "wrong_region_location" in n for n in notes)
+    assert any("generic_to_named_encounter" in n for n in notes)
 
 
 def test_unknown_becomes_generic():
@@ -57,6 +58,27 @@ def test_wrong_region_named_location():
     assert fixed.primary_location_name == "Generic Kanto Forest"
     assert fixed.primary_region == "Kanto"
     assert any("wrong_region_location" in n or "region_mismatch" in n for n in notes)
+
+
+def test_generic_promoted_to_named_encounter():
+    ann = LocationAnnotation(
+        card_id="base1-18",
+        primary_location_name="Generic Kanto Wilderness",
+        primary_region="Kanto",
+        location_category="unknown",
+        confidence=0.72,
+        evidence_sources=["art"],
+        is_abstract_background=False,
+        reasoning="Generic water scene",
+    )
+    encounters = [
+        "Safari Zone Middle",
+        "Safari Zone 1 East",
+        "Route 10",
+    ]
+    fixed, notes = correct_annotation(ann, "Kanto", [], encounters_in_set_region=encounters)
+    assert fixed.primary_location_name == "Safari Zone Middle"
+    assert any("generic_to_named_encounter" in n for n in notes)
 
 
 def test_abstract_unchanged():

@@ -3,6 +3,8 @@ from pokemon_card_localizer.pipeline.encounter_utils import (
     humanize_area_slug,
     infer_game_comparison,
     locations_match,
+    pick_best_encounter_for_generic,
+    promote_generic_to_named,
     summarize_encounters,
 )
 
@@ -31,3 +33,22 @@ def test_best_encounter_match_fuzzy():
     match, score = best_encounter_match("Mt Moon", ["Mt. Moon"])
     assert match == "Mt. Moon"
     assert score >= 0.5
+
+
+def test_pick_best_encounter_for_generic_forest():
+    picked = pick_best_encounter_for_generic(
+        "Generic Kanto Forest",
+        "forest",
+        ["Route 7", "Viridian Forest", "Route 3"],
+    )
+    assert picked == "Viridian Forest"
+
+
+def test_promote_generic_to_named():
+    promoted, notes = promote_generic_to_named(
+        "Generic Kanto Grassland",
+        "grassland",
+        ["Vermilion City", "Route 7", "Route 8"],
+    )
+    assert promoted in {"Route 7", "Route 8", "Vermilion City"}
+    assert notes

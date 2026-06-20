@@ -44,20 +44,6 @@ class ReferenceAgent:
 
         candidates = self._filter_location_candidates(region_prior, species_data, max_candidates)
 
-        # Boost named encounter locations into candidates for map readiness
-        for sp in species_data:
-            for loc in sp.get("game_encounters", {}).get("encounters_in_set_region", [])[:10]:
-                if not any(c["display_name"] == loc for c in candidates):
-                    candidates.insert(
-                        0,
-                        {
-                            "location_id": -500,
-                            "display_name": loc,
-                            "region": region_prior,
-                            "category": "route",
-                        },
-                    )
-
         return {
             "card_id": card.id,
             "name": card.name,
@@ -108,10 +94,39 @@ class ReferenceAgent:
     ) -> list[dict[str, Any]]:
         locations = self.cache.get_locations()
         habitats = {s.get("habitat") for s in species_data if s.get("habitat")}
+        special_names = {"Abstract/Studio", "Unknown"}
+        seen: set[str] = set()
+        ordered: list[dict[str, Any]] = []
+
+        def add(loc: dict[str, Any]) -> None:
+            name = loc["display_name"]
+            if name in seen or name in special_names:
+                return
+            seen.add(name)
+            ordered.append(loc)
+
+        encounter_names: list[str] = []
+        for sp in species_data:
+            for loc_name in sp.get("game_encounters", {}).get("encounters_in_set_region", []):
+                if loc_name not in encounter_names:
+                    encounter_names.append(loc_name)
+        for loc_name in encounter_names:
+            add(
+                {
+                    "location_id": -500,
+                    "display_name": loc_name,
+                    "region": region_prior,
+                    "category": "route",
+                }
+            )
+
+        if region_prior:
+            for generic in build_generic_locations_for_region(region_prior):
+                add(generic)
 
         def score(loc: dict[str, Any]) -> int:
             name = loc["display_name"]
-            if name in ("Abstract/Studio", "Unknown"):
+            if name in special_names:
                 return 0
             if name.startswith("Generic "):
                 return 5 if region_prior and loc.get("region") == region_prior else 1
@@ -133,22 +148,17 @@ class ReferenceAgent:
                         value += 2
             return value
 
-        ranked = sorted(locations, key=score, reverse=True)
-        special = [loc for loc in locations if loc["display_name"] in ("Abstract/Studio", "Unknown")]
+        set_region_locs = [
+            loc for loc in locations if region_prior and loc.get("region") == region_prior
+        ]
+        set_region_locs.sort(key=score, reverse=True)
+        for loc in set_region_locs:
+            add(loc)
+            if len(ordered) >= max_candidates:
+                break
 
-        if region_prior:
-            generics = build_generic_locations_for_region(region_prior)
-            ranked_names = {loc["display_name"] for loc in ranked}
-            for g in generics:
-                if g["display_name"] not in ranked_names:
-                    ranked.insert(0, g)
-
-        top = [
-            loc
-            for loc in ranked
-            if loc["display_name"] not in ("Abstract/Studio", "Unknown")
-        ][: max(max_candidates - 2, 0)]
-        return top + special
+        special = [loc for loc in locations if loc["display_name"] in special_names]
+        return ordered[:max_candidates] + special
 
     def context_to_json(self, card: CardRecord) -> str:
         return json.dumps(self.build_card_context(card), indent=2)

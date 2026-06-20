@@ -14,7 +14,9 @@ from pokemon_card_localizer.models import (
 from pokemon_card_localizer.pipeline.encounter_utils import (
     classify_map_location,
     infer_game_comparison,
+    promote_generic_to_named,
 )
+from pokemon_card_localizer.pipeline.geocoding import resolve_coordinates
 from pokemon_card_localizer.pipeline.location_corrections import correct_annotation
 from pokemon_card_localizer.sources.catalog_store import CatalogStore
 from pokemon_card_localizer.sources.pokeapi_cache import PokeAPICache
@@ -48,6 +50,7 @@ class MergeAgent:
             annotation.is_abstract_background,
             set_region_prior,
             encounters_in_set_region,
+            location_category=annotation.location_category,
         )
         return GameComparison(**inferred)
 
@@ -71,10 +74,29 @@ class MergeAgent:
             encounters_in_set_region=in_region,
         )
 
+        if corrected.primary_location_name != annotation.primary_location_name:
+            corrected.game_comparison = None
+
         game_comparison = self._resolve_game_comparison(
             corrected, set_region_prior, in_region
         )
         corrected.game_comparison = game_comparison
+
+        if corrected.primary_location_name.startswith("Generic ") and in_region:
+            promoted, promo_notes = promote_generic_to_named(
+                corrected.primary_location_name,
+                corrected.location_category,
+                in_region,
+                closest_game_location=game_comparison.closest_game_location,
+            )
+            if promoted != corrected.primary_location_name:
+                corrected.primary_location_name = promoted
+                correction_notes.extend(promo_notes)
+                corrected.game_comparison = None
+                game_comparison = self._resolve_game_comparison(
+                    corrected, set_region_prior, in_region
+                )
+                corrected.game_comparison = game_comparison
 
         confidence = corrected.confidence
         sources = set(corrected.evidence_sources)
@@ -197,9 +219,23 @@ class MergeAgent:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         out = OUTPUT_DIR / "map_ready.parquet"
         if "is_mappable" in df.columns:
-            mappable = df[df["is_mappable"] == True]  # noqa: E712
+            mappable = df[df["is_mappable"] == True].copy()  # noqa: E712
         else:
-            mappable = df
+            mappable = df.copy()
+
+        coords = mappable.apply(
+            lambda row: resolve_coordinates(
+                row.get("primary_location_name", ""),
+                row.get("primary_region"),
+                row.get("map_location_type", ""),
+            ),
+            axis=1,
+            result_type="expand",
+        )
+        mappable["latitude"] = coords[0]
+        mappable["longitude"] = coords[1]
+        mappable["geocode_source"] = coords[2]
+
         cols = [
             c
             for c in [
@@ -214,6 +250,9 @@ class MergeAgent:
                 "confidence",
                 "game_comparison_alignment",
                 "game_comparison_closest_location",
+                "latitude",
+                "longitude",
+                "geocode_source",
                 "image_path",
             ]
             if c in mappable.columns

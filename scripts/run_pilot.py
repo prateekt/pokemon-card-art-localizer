@@ -60,7 +60,7 @@ def _accuracy_report(df: pd.DataFrame, set_names: list[str]) -> dict:
     }
 
 
-def main(first_n: int = 10, use_batch: bool = True, skip_ingest: bool = False, skip_reference: bool = False) -> None:
+def main(first_n: int = 10, use_batch: bool = True, skip_ingest: bool = False, skip_reference: bool = False, reannotate: bool = False) -> None:
     ensure_data_dirs()
     init_api(POKEMONTCG_IO_API_KEY)
     set_names = get_first_n_set_names(first_n)
@@ -84,8 +84,16 @@ def main(first_n: int = 10, use_batch: bool = True, skip_ingest: bool = False, s
     )
     orch = Orchestrator(ctx)
 
+    if reannotate:
+        cleared = store.clear_annotations_for_reannotation(set_names=set_names)
+        report_reannotate = {"cleared_cards": cleared, "set_names": set_names}
+    else:
+        report_reannotate = None
+
     timings: dict[str, float] = {}
     report: dict = {"first_n_sets": first_n, "set_names": set_names}
+    if report_reannotate:
+        report["reannotate"] = report_reannotate
 
     if skip_ingest:
         report["ingest"] = {"skipped": True}
@@ -152,4 +160,5 @@ if __name__ == "__main__":
     batch = "--pilot" not in sys.argv
     skip_ingest = "--skip-ingest" in sys.argv
     skip_reference = "--skip-reference" in sys.argv
-    main(first_n=n, use_batch=batch, skip_ingest=skip_ingest, skip_reference=skip_reference)
+    reannotate = "--reannotate" in sys.argv
+    main(first_n=n, use_batch=batch, skip_ingest=skip_ingest, skip_reference=skip_reference, reannotate=reannotate)

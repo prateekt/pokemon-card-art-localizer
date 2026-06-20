@@ -196,11 +196,154 @@ def summarize_encounters(
     }
 
 
+def category_from_generic_label(primary_location: str) -> str:
+    """Infer biome category from labels like 'Generic Kanto Forest'."""
+    label = primary_location.removeprefix("Generic ").strip().lower()
+    for prefix in REGION_PREFIXES:
+        if label.startswith(prefix):
+            label = label[len(prefix) :].strip()
+            break
+    if "forest" in label or "woods" in label:
+        return "forest"
+    if "water" in label:
+        return "water"
+    if "cave" in label:
+        return "cave"
+    if "mountain" in label:
+        return "mountain"
+    if "grassland" in label:
+        return "grassland"
+    if "route" in label:
+        return "route"
+    if "building" in label:
+        return "building"
+    if "town" in label or "city" in label:
+        return "city"
+    if "landmark" in label:
+        return "landmark"
+    return "unknown"
+
+
+def filter_encounters_by_category(category: str, encounters: list[str]) -> list[str]:
+    category = category.lower()
+    if category == "forest":
+        return [loc for loc in encounters if "forest" in loc.lower() or "woods" in loc.lower()]
+    if category == "water":
+        return [
+            loc
+            for loc in encounters
+            if any(
+                token in loc.lower()
+                for token in ("route", "sea", "cave", "island", "lake", "shore", "water", "beach", "bay")
+            )
+        ]
+    if category == "cave":
+        return [loc for loc in encounters if any(token in loc.lower() for token in ("cave", "tunnel", "cavern"))]
+    if category in ("route", "grassland"):
+        return [loc for loc in encounters if "route" in loc.lower()]
+    if category == "mountain":
+        return [
+            loc
+            for loc in encounters
+            if any(token in loc.lower() for token in ("mountain", "volcano", "victory road", "mt.", "mt "))
+        ]
+    if category == "building":
+        return [
+            loc
+            for loc in encounters
+            if any(token in loc.lower() for token in ("tower", "plant", "mansion", "building", "lab", "center", "gym"))
+        ]
+    if category in ("city", "landmark"):
+        return [loc for loc in encounters if any(token in loc.lower() for token in ("city", "town", "park", "zone"))]
+    return encounters
+
+
+def _landmark_score(name: str, category: str) -> int:
+    lower = name.lower()
+    score = 0
+    if "route" in lower and not any(token in lower for token in ("forest", "zone", "sea")):
+        score -= 2
+    if category == "forest" and ("forest" in lower or "woods" in lower):
+        score += 5
+    if category == "water" and any(token in lower for token in ("sea", "island", "beach", "lake", "shore", "bay")):
+        score += 5
+    if category == "cave" and any(token in lower for token in ("cave", "tunnel", "cavern")):
+        score += 5
+    if category == "mountain" and any(token in lower for token in ("mountain", "victory road", "volcano", "mt.")):
+        score += 5
+    if category == "building" and any(token in lower for token in ("tower", "plant", "mansion", "lab", "center")):
+        score += 5
+    if category == "grassland" and "route" in lower:
+        score += 1
+    if category in ("city", "landmark") and any(token in lower for token in ("city", "town", "park")):
+        score += 4
+    if category == "unknown" and any(token in lower for token in ("forest", "cave", "zone", "city", "island", "tower")):
+        score += 2
+    return score
+
+
+def pick_best_encounter_for_generic(
+    primary_location: str,
+    location_category: str,
+    encounters_in_set_region: list[str],
+) -> str | None:
+    """Choose the best named encounter for a generic biome label."""
+    if not primary_location.startswith("Generic ") or not encounters_in_set_region:
+        return None
+
+    category = location_category.lower() or category_from_generic_label(primary_location)
+    filtered = filter_encounters_by_category(category, encounters_in_set_region)
+    pool = filtered if filtered else encounters_in_set_region
+
+    if len(pool) == 1:
+        return pool[0]
+
+    generic_label = primary_location.removeprefix("Generic ").strip()
+    best, score = best_encounter_match(generic_label, pool)
+    if best and score >= 0.25:
+        return best
+
+    ranked = sorted(pool, key=lambda name: _landmark_score(name, category), reverse=True)
+    if ranked and _landmark_score(ranked[0], category) > 0:
+        return ranked[0]
+
+    if filtered:
+        return filtered[0]
+    return None
+
+
+def promote_generic_to_named(
+    primary_location: str,
+    location_category: str,
+    encounters_in_set_region: list[str],
+    closest_game_location: str | None = None,
+) -> tuple[str, list[str]]:
+    notes: list[str] = []
+    if not primary_location.startswith("Generic ") or not encounters_in_set_region:
+        return primary_location, notes
+
+    picked = pick_best_encounter_for_generic(
+        primary_location, location_category, encounters_in_set_region
+    )
+    if (
+        not picked
+        and closest_game_location
+        and closest_game_location in encounters_in_set_region
+    ):
+        picked = closest_game_location
+
+    if picked and picked != primary_location:
+        notes.append(f"generic_to_named_encounter: {primary_location} -> {picked}")
+        return picked, notes
+    return primary_location, notes
+
+
 def infer_game_comparison(
     primary_location: str,
     is_abstract: bool,
     set_region_prior: str | None,
     encounters_in_set_region: list[str],
+    location_category: str = "unknown",
 ) -> dict[str, Any]:
     if is_abstract or primary_location == "Abstract/Studio":
         return {
@@ -239,13 +382,16 @@ def infer_game_comparison(
         }
 
     if primary_location.startswith("Generic "):
+        closest = pick_best_encounter_for_generic(
+            primary_location, location_category, encounters_in_set_region
+        ) or encounters_in_set_region[0]
         return {
             "alignment": "partial",
-            "closest_game_location": encounters_in_set_region[0],
+            "closest_game_location": closest,
             "closest_game": None,
             "note": (
                 f"Generic biome used; species appears in {set_region_prior or 'set region'} "
-                f"at areas including {encounters_in_set_region[0]}."
+                f"at areas including {closest}."
             ),
         }
 
@@ -277,30 +423,6 @@ def try_upgrade_to_named_encounter(
     set_region_prior: str | None,
     encounters_in_set_region: list[str],
 ) -> tuple[str, list[str]]:
-    """If generic, try to snap to a single matching named encounter in set region."""
-    notes: list[str] = []
-    if not primary_location.startswith("Generic ") or not encounters_in_set_region:
-        return primary_location, notes
-
-    category = location_category.lower()
-    filtered = encounters_in_set_region
-    if category == "forest":
-        filtered = [l for l in filtered if "forest" in l.lower() or "woods" in l.lower()]
-    elif category == "water":
-        filtered = [l for l in filtered if any(x in l.lower() for x in ("route", "sea", "cave", "island", "lake", "shore", "water"))]
-    elif category == "cave":
-        filtered = [l for l in filtered if any(x in l.lower() for x in ("cave", "tunnel", "cavern"))]
-    elif category == "route" or category == "grassland":
-        filtered = [l for l in filtered if "route" in l.lower()]
-
-    if len(filtered) == 1:
-        notes.append(f"generic_to_named_encounter: {primary_location} -> {filtered[0]}")
-        return filtered[0], notes
-    if len(filtered) > 1:
-        # Prefer the encounter whose name best matches the generic category label.
-        generic_label = primary_location.removeprefix("Generic ").strip()
-        best, score = best_encounter_match(generic_label, filtered)
-        if best and score >= 0.35:
-            notes.append(f"generic_to_named_encounter: {primary_location} -> {best}")
-            return best, notes
-    return primary_location, notes
+    """If generic, try to snap to a matching named encounter in set region."""
+    _ = set_region_prior
+    return promote_generic_to_named(primary_location, location_category, encounters_in_set_region)

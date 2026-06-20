@@ -102,6 +102,16 @@ class PokeAPICache:
             return "landmark"
         return "unknown"
 
+    @staticmethod
+    def _parse_location_region(region_field: Any, region_map: dict[int, str]) -> str | None:
+        if isinstance(region_field, dict):
+            name = region_field.get("name", "")
+            return name.replace("-", " ").title() if name else None
+        if isinstance(region_field, int):
+            raw = region_map.get(region_field)
+            return raw.replace("-", " ").title() if raw else None
+        return None
+
     def build_location_ontology(self, force: bool = False) -> list[dict[str, Any]]:
         if self.locations_path.exists() and not force:
             self._locations = json.loads(self.locations_path.read_text())
@@ -115,8 +125,7 @@ class PokeAPICache:
         locations: list[dict[str, Any]] = []
         for loc_item in self._paginate("location"):
             loc = self._get(loc_item["url"].replace(self.base_url + "/", ""))
-            region_id = loc.get("region")
-            region_name = region_map.get(region_id) if isinstance(region_id, int) else None
+            region_name = self._parse_location_region(loc.get("region"), region_map)
             display_name = loc["name"].replace("-", " ").title()
             locations.append(
                 {

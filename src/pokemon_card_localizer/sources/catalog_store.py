@@ -380,6 +380,47 @@ class CatalogStore:
                 (cache_key, image_path, file_uri, mime_type),
             )
 
+    def clear_annotations_for_reannotation(self, set_names: list[str] | None = None) -> int:
+        """Remove vision/merge results so cards can be batch-annotated again."""
+        with self._connect() as conn:
+            if set_names:
+                placeholders = ",".join("?" for _ in set_names)
+                card_rows = conn.execute(
+                    f"SELECT id FROM cards WHERE set_name IN ({placeholders})",
+                    set_names,
+                ).fetchall()
+                card_ids = [row["id"] for row in card_rows]
+                if not card_ids:
+                    return 0
+                id_placeholders = ",".join("?" for _ in card_ids)
+                conn.execute(
+                    f"DELETE FROM vision_results WHERE card_id IN ({id_placeholders})",
+                    card_ids,
+                )
+                conn.execute(
+                    f"DELETE FROM merged_annotations WHERE card_id IN ({id_placeholders})",
+                    card_ids,
+                )
+                cur = conn.execute(
+                    f"""
+                    UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id IN ({id_placeholders})
+                    """,
+                    [CardStatus.IMAGE_DOWNLOADED.value, *card_ids],
+                )
+                return cur.rowcount
+
+            conn.execute("DELETE FROM vision_results")
+            conn.execute("DELETE FROM merged_annotations")
+            cur = conn.execute(
+                """
+                UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE image_path IS NOT NULL
+                """,
+                (CardStatus.IMAGE_DOWNLOADED.value,),
+            )
+            return cur.rowcount
+
     def reset_orphan_batched_cards(self) -> int:
         """Return BATCHED cards without vision results to IMAGE_DOWNLOADED."""
         with self._connect() as conn:
