@@ -238,6 +238,11 @@ class CatalogStore:
             CardStatus.IMAGE_DOWNLOADED.value,
             CardStatus.BATCHED.value,
         ]
+        active_batch_ids = self.get_active_batch_card_ids()
+        if active_batch_ids:
+            placeholders = ",".join("?" for _ in active_batch_ids)
+            query += f" AND c.id NOT IN ({placeholders})"
+            params.extend(sorted(active_batch_ids))
         if set_name:
             query += " AND c.set_name = ?"
             params.append(set_name)
@@ -328,10 +333,15 @@ class CatalogStore:
                     {
                         "card_id": card.id,
                         "set_id": card.set_id,
+                        "set_name": card.set_name,
+                        "set_series": card.set_series,
                         "number": card.number,
                         "name": card.name,
                         "artist": card.artist,
                         "rarity": card.rarity,
+                        "supertype": card.supertype,
+                        "subtypes": card.subtypes,
+                        "flavor_text": card.flavor_text,
                         "pokedex_numbers": card.national_pokedex_numbers,
                         "image_path": card.image_path,
                     }
@@ -421,19 +431,40 @@ class CatalogStore:
             )
             return cur.rowcount
 
+    def get_active_batch_card_ids(self) -> set[str]:
+        ids: set[str] = set()
+        for job in self.get_incomplete_batch_jobs():
+            ids.update(job.get("metadata", {}).get("card_ids", []))
+        return ids
+
     def reset_orphan_batched_cards(self) -> int:
-        """Return BATCHED cards without vision results to IMAGE_DOWNLOADED."""
+        """Return BATCHED cards without vision results to IMAGE_DOWNLOADED (skip in-flight jobs)."""
+        active = self.get_active_batch_card_ids()
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE status = ?
-                  AND id NOT IN (
-                    SELECT card_id FROM vision_results WHERE status = 'done'
-                  )
-                """,
-                (CardStatus.IMAGE_DOWNLOADED.value, CardStatus.BATCHED.value),
-            )
+            if active:
+                placeholders = ",".join("?" for _ in active)
+                cur = conn.execute(
+                    f"""
+                    UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE status = ?
+                      AND id NOT IN (
+                        SELECT card_id FROM vision_results WHERE status = 'done'
+                      )
+                      AND id NOT IN ({placeholders})
+                    """,
+                    [CardStatus.IMAGE_DOWNLOADED.value, CardStatus.BATCHED.value, *sorted(active)],
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE cards SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE status = ?
+                      AND id NOT IN (
+                        SELECT card_id FROM vision_results WHERE status = 'done'
+                      )
+                    """,
+                    (CardStatus.IMAGE_DOWNLOADED.value, CardStatus.BATCHED.value),
+                )
             return cur.rowcount
 
     def reset_cards_to_pending(self, card_ids: list[str]) -> int:
@@ -457,11 +488,19 @@ class CatalogStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT job_ref, status, metadata_json, created_at
-                FROM job_runs
-                WHERE job_type = 'gemini_batch'
-                  AND status NOT IN ('JOB_STATE_SUCCEEDED', 'JOB_STATE_FAILED', 'JOB_STATE_CANCELLED')
-                ORDER BY id DESC
+                SELECT j.job_ref, j.status, j.metadata_json, j.created_at
+                FROM job_runs j
+                INNER JOIN (
+                    SELECT job_ref, MAX(id) AS max_id
+                    FROM job_runs
+                    WHERE job_type = 'gemini_batch'
+                    GROUP BY job_ref
+                ) latest ON j.id = latest.max_id
+                WHERE j.job_type = 'gemini_batch'
+                  AND j.status NOT IN (
+                    'JOB_STATE_SUCCEEDED', 'JOB_STATE_FAILED', 'JOB_STATE_CANCELLED'
+                  )
+                ORDER BY j.id DESC
                 """
             ).fetchall()
         return [

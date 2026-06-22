@@ -195,7 +195,155 @@ class MergeAgent:
             for row in rows:
                 f.write(json.dumps(row) + "\n")
         self.export_map_ready(df)
+        self.export_catalog_csv(df)
         return out
+
+    @staticmethod
+    def _join_list_field(value, sep: str = "; ") -> str:
+        if value is None or (isinstance(value, float) and value != value):
+            return ""
+        if isinstance(value, str):
+            if value.startswith("["):
+                try:
+                    parsed = json.loads(value)
+                    if isinstance(parsed, list):
+                        return sep.join(str(v) for v in parsed)
+                except json.JSONDecodeError:
+                    pass
+            return value
+        if isinstance(value, list):
+            return sep.join(str(v) for v in value)
+        return str(value)
+
+    @staticmethod
+    def _format_alternate_locations(value) -> str:
+        if not value:
+            return ""
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                return value
+        if not isinstance(value, list):
+            return str(value)
+        parts = []
+        for item in value:
+            if isinstance(item, dict):
+                name = item.get("location_name", "")
+                region = item.get("region")
+                conf = item.get("confidence")
+                label = name
+                if region:
+                    label = f"{name} ({region})"
+                if conf is not None:
+                    label = f"{label}, {conf:.2f}"
+                parts.append(label)
+            else:
+                parts.append(str(item))
+        return "; ".join(parts)
+
+    def export_catalog_csv(self, df=None) -> Path:
+        """Human-readable CSV of the full annotated catalog with geocoding."""
+        import pandas as pd
+
+        from pokemon_card_localizer.pipeline.geocoding import resolve_coordinates
+
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        if df is None:
+            rows = self._flatten_for_export(self.store.get_merged_annotations())
+            df = pd.DataFrame(rows)
+
+        out = df.copy()
+        coords = out.apply(
+            lambda row: resolve_coordinates(
+                row.get("primary_location_name", ""),
+                row.get("primary_region"),
+                row.get("map_location_type", ""),
+            ),
+            axis=1,
+            result_type="expand",
+        )
+        out["latitude"] = coords[0]
+        out["longitude"] = coords[1]
+        out["geocode_source"] = coords[2]
+
+        out["pokemon_dex_numbers"] = out.get("pokedex_numbers", pd.Series(dtype=str)).map(
+            self._join_list_field
+        )
+        out["habitats"] = out.get("habitat_ref", pd.Series(dtype=str)).map(self._join_list_field)
+        out["visual_cues_text"] = out.get("visual_cues", pd.Series(dtype=str)).map(self._join_list_field)
+        out["evidence_sources_text"] = out.get("evidence_sources", pd.Series(dtype=str)).map(
+            self._join_list_field
+        )
+        out["merge_corrections_text"] = out.get("merge_corrections", pd.Series(dtype=str)).map(
+            self._join_list_field
+        )
+        out["subtypes_text"] = out.get("subtypes", pd.Series(dtype=str)).map(self._join_list_field)
+        out["alternate_locations_text"] = out.get("alternate_locations", pd.Series(dtype=str)).map(
+            self._format_alternate_locations
+        )
+
+        catalog_cols = [
+            ("card_id", "card_id"),
+            ("name", "card_name"),
+            ("set_id", "set_id"),
+            ("set_name", "set_name"),
+            ("set_series", "set_series"),
+            ("number", "card_number"),
+            ("rarity", "rarity"),
+            ("supertype", "supertype"),
+            ("subtypes_text", "subtypes"),
+            ("pokemon_dex_numbers", "pokemon_dex_numbers"),
+            ("artist", "artist"),
+            ("primary_location_name", "primary_location"),
+            ("primary_region", "region"),
+            ("location_category", "location_category"),
+            ("map_location_type", "map_location_type"),
+            ("is_mappable", "is_mappable"),
+            ("is_abstract_background", "is_abstract_background"),
+            ("latitude", "latitude"),
+            ("longitude", "longitude"),
+            ("geocode_source", "geocode_source"),
+            ("confidence", "confidence"),
+            ("set_region_prior", "set_region_prior"),
+            ("habitats", "habitats"),
+            ("game_comparison_alignment", "game_alignment"),
+            ("game_comparison_closest_location", "closest_game_location"),
+            ("game_comparison_closest_game", "closest_game"),
+            ("game_comparison_note", "game_alignment_note"),
+            ("visual_cues_text", "visual_cues"),
+            ("evidence_sources_text", "evidence_sources"),
+            ("alternate_locations_text", "alternate_locations"),
+            ("merge_corrections_text", "merge_corrections"),
+            ("reasoning", "reasoning"),
+            ("annotated_at", "annotated_at"),
+            ("model", "model"),
+            ("image_path", "image_path"),
+        ]
+        available = [(src, dst) for src, dst in catalog_cols if src in out.columns]
+        catalog = out[[src for src, _ in available]].rename(columns=dict(available))
+
+        def _card_num_sort(val) -> tuple[int, str]:
+            text = str(val)
+            head = text.split("/")[0]
+            if head.isdigit():
+                return (0, int(head))
+            return (1, text)
+
+        catalog = catalog.assign(
+            _sort_num=catalog["card_number"].map(_card_num_sort) if "card_number" in catalog.columns else 0
+        ).sort_values(["set_id", "_sort_num"], kind="stable").drop(columns=["_sort_num"])
+
+        catalog_path = OUTPUT_DIR / "pokemon_card_locations.csv"
+        catalog.to_csv(catalog_path, index=False, float_format="%.6f")
+
+        if "is_mappable" in catalog.columns:
+            map_path = OUTPUT_DIR / "pokemon_card_locations_map_ready.csv"
+            catalog[catalog["is_mappable"] == True].to_csv(  # noqa: E712
+                map_path, index=False, float_format="%.6f"
+            )
+
+        return catalog_path
 
     @staticmethod
     def _flatten_for_export(rows: list[dict]) -> list[dict]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from google import genai
@@ -12,14 +13,18 @@ from pokemon_card_localizer.config import (
     ANNOTATION_WORKERS,
     BATCH_CHUNK_SIZE,
     BATCH_POLL_INTERVAL,
+    BATCH_STALE_MINUTES,
     GEMINI_API_KEY,
     OUTPUT_DIR,
     PROMPTS_DIR,
 )
 from pokemon_card_localizer.models import CardStatus, LocationAnnotation
 from pokemon_card_localizer.pipeline.image_utils import load_image_bytes_for_model
+from pokemon_card_localizer.pipeline.job_checkpoint import log_progress, save_checkpoint
 from pokemon_card_localizer.sources.catalog_store import CatalogStore
 from pokemon_card_localizer.sources.gemini_file_cache import GeminiFileCache
+
+BATCH_SUBMIT_MAX_ATTEMPTS = 5
 
 
 @dataclass
@@ -154,17 +159,46 @@ class VisionAgent:
             print(f"Submitted {len(jobs)} batch chunks ({sum(len(j.card_ids) for j in jobs)} cards)")
         return jobs[0].job_name
 
+    def _submit_jsonl_batch(
+        self,
+        jsonl_path,
+        chunk_name: str,
+    ):
+        from google.genai.errors import ClientError
+
+        last_error: Exception | None = None
+        for attempt in range(1, BATCH_SUBMIT_MAX_ATTEMPTS + 1):
+            try:
+                uploaded = self.client.files.upload(
+                    file=str(jsonl_path),
+                    config=types.UploadFileConfig(mime_type="application/json"),
+                )
+                batch_job = self.client.batches.create(
+                    model=ANNOTATION_MODEL,
+                    src=uploaded.name,
+                    config={"display_name": chunk_name},
+                )
+                return batch_job
+            except ClientError as exc:
+                last_error = exc
+                if attempt >= BATCH_SUBMIT_MAX_ATTEMPTS:
+                    break
+                log_progress(f"  Batch submit retry {attempt}/{BATCH_SUBMIT_MAX_ATTEMPTS}: {exc}")
+                time.sleep(min(2**attempt, 30))
+        raise RuntimeError(f"Failed to submit batch {chunk_name}") from last_error
+
     def submit_batch_chunks(
         self,
         limit: int | None = None,
         display_name: str = "pokemon-location-batch",
         chunk_size: int | None = None,
+        max_chunks: int | None = None,
     ) -> list[BatchChunkResult]:
         from pokemon_card_localizer.pipeline.batch_builder import BatchBuilder
 
         reset = self.store.reset_orphan_batched_cards()
         if reset:
-            print(f"Reset {reset} orphan BATCHED cards to IMAGE_DOWNLOADED")
+            log_progress(f"Reset {reset} orphan BATCHED cards to IMAGE_DOWNLOADED")
 
         pending = self.store.get_cards_pending_annotation(limit=limit)
         if not pending:
@@ -173,26 +207,20 @@ class VisionAgent:
         size = chunk_size or BATCH_CHUNK_SIZE
         builder = self._make_builder()
         chunks = builder.chunk_cards(pending, size)
+        if max_chunks is not None:
+            chunks = chunks[:max_chunks]
         results: list[BatchChunkResult] = []
 
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         for idx, chunk in enumerate(chunks):
             card_ids = [c.id for c in chunk]
-            jsonl_path = OUTPUT_DIR / f"batch_requests_{idx:04d}.jsonl"
-            print(f"Building batch chunk {idx + 1}/{len(chunks)} ({len(chunk)} cards)...")
+            jsonl_path = OUTPUT_DIR / f"batch_requests_{int(time.time())}_{idx:04d}.jsonl"
+            log_progress(f"Building batch chunk ({len(chunk)} cards, {len(pending)} pending)...")
             builder.build_jsonl(chunk, outfile=jsonl_path)
-            print(f"  JSONL size: {jsonl_path.stat().st_size / 1e6:.1f} MB")
+            log_progress(f"  JSONL size: {jsonl_path.stat().st_size / 1e6:.1f} MB")
 
-            uploaded = self.client.files.upload(
-                file=str(jsonl_path),
-                config=types.UploadFileConfig(mime_type="application/json"),
-            )
             chunk_name = f"{display_name}-{idx + 1:04d}"
-            batch_job = self.client.batches.create(
-                model=ANNOTATION_MODEL,
-                src=uploaded.name,
-                config={"display_name": chunk_name},
-            )
+            batch_job = self._submit_jsonl_batch(jsonl_path, chunk_name)
             state = batch_job.state.name if batch_job.state else "UNKNOWN"
             self.store.update_cards_status(card_ids, CardStatus.BATCHED)
             self.store.log_job(
@@ -214,39 +242,105 @@ class VisionAgent:
                     state=state,
                 )
             )
-            print(f"Submitted {batch_job.name} ({len(chunk)} cards)")
+            save_checkpoint(batch_chunk_submitted=batch_job.name, cards=len(card_ids))
+            log_progress(f"Submitted {batch_job.name} ({len(chunk)} cards)")
         return results
 
+    def _recover_stale_batch_jobs(self) -> int:
+        """Cancel Gemini batch jobs stuck in RUNNING and reset their cards for resubmit."""
+        from datetime import datetime, timezone
+
+        recovered = 0
+        now = datetime.now(timezone.utc)
+        for row in self.store.get_incomplete_batch_jobs():
+            job_ref = row["job_ref"]
+            card_ids = row.get("metadata", {}).get("card_ids", [])
+            try:
+                batch_job = self.client.batches.get(name=job_ref)
+            except Exception as exc:
+                log_progress(f"Stale check skipped {job_ref}: {exc}")
+                continue
+            state = batch_job.state.name if batch_job.state else "UNKNOWN"
+            if state != "JOB_STATE_RUNNING":
+                continue
+            update_time = getattr(batch_job, "update_time", None)
+            if not update_time:
+                continue
+            stale_min = (now - update_time).total_seconds() / 60
+            if stale_min < BATCH_STALE_MINUTES:
+                continue
+            log_progress(
+                f"Recovering stale batch {job_ref} (RUNNING, no update for {stale_min:.0f}m)"
+            )
+            try:
+                self.client.batches.cancel(name=job_ref)
+            except Exception as exc:
+                log_progress(f"  Cancel failed (continuing): {exc}")
+            self.store.log_job("gemini_batch", job_ref, "JOB_STATE_CANCELLED", {})
+            reset = self.store.reset_cards_to_pending(card_ids)
+            log_progress(f"  Reset {reset} cards for resubmit")
+            recovered += 1
+        return recovered
+
     def poll_batch(self, job_name: str, poll_interval: int | None = None) -> str:
+        from datetime import datetime, timezone
+
         interval = poll_interval if poll_interval is not None else BATCH_POLL_INTERVAL
         while True:
             batch_job = self.client.batches.get(name=job_name)
             state = batch_job.state.name if batch_job.state else "UNKNOWN"
-            print(f"Batch {job_name}: {state}")
+            log_progress(f"Batch {job_name}: {state}")
             if state in {"JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED"}:
                 self.store.log_job("gemini_batch", job_name, state, {})
                 return state
+            update_time = getattr(batch_job, "update_time", None)
+            if state == "JOB_STATE_RUNNING" and update_time:
+                stale_min = (datetime.now(timezone.utc) - update_time).total_seconds() / 60
+                if stale_min >= BATCH_STALE_MINUTES:
+                    log_progress(
+                        f"Batch {job_name} stale ({stale_min:.0f}m); cancelling for retry"
+                    )
+                    try:
+                        self.client.batches.cancel(name=job_name)
+                    except Exception as exc:
+                        log_progress(f"  Cancel failed: {exc}")
+                    self.store.log_job("gemini_batch", job_name, "JOB_STATE_CANCELLED", {})
+                    return "JOB_STATE_CANCELLED"
             time.sleep(interval)
 
     def poll_batch_chunks(
         self,
         jobs: list[BatchChunkResult],
         poll_interval: int | None = None,
+        parallel: bool = True,
     ) -> list[BatchChunkResult]:
-        updated: list[BatchChunkResult] = []
-        for job in jobs:
-            state = self.poll_batch(job.job_name, poll_interval=poll_interval)
-            updated.append(
-                BatchChunkResult(
-                    job_name=job.job_name,
-                    card_ids=job.card_ids,
-                    jsonl_path=job.jsonl_path,
-                    state=state,
-                )
+        interval = poll_interval if poll_interval is not None else BATCH_POLL_INTERVAL
+
+        def poll_one(job: BatchChunkResult) -> BatchChunkResult:
+            state = self.poll_batch(job.job_name, poll_interval=interval)
+            result = BatchChunkResult(
+                job_name=job.job_name,
+                card_ids=job.card_ids,
+                jsonl_path=job.jsonl_path,
+                state=state,
             )
-            if state in {"JOB_STATE_FAILED", "JOB_STATE_CANCELLED"}:
+            if state == "JOB_STATE_SUCCEEDED":
+                result.parsed = self.parse_batch_results(job.job_name)
+                print(f"Parsed {result.parsed} results from {job.job_name}")
+            elif state in {"JOB_STATE_FAILED", "JOB_STATE_CANCELLED"}:
                 reset = self.store.reset_cards_to_pending(job.card_ids)
                 print(f"Reset {reset} cards after batch {state} for {job.job_name}")
+            return result
+
+        if not parallel or len(jobs) <= 1:
+            return [poll_one(job) for job in jobs]
+
+        workers = min(len(jobs), 8)
+        updated: list[BatchChunkResult] = []
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(poll_one, job): job for job in jobs}
+            for future in as_completed(futures):
+                updated.append(future.result())
         return updated
 
     def parse_batch_results(self, job_name: str) -> int:
@@ -279,18 +373,36 @@ class VisionAgent:
         chunk_size: int | None = None,
         display_name: str = "pokemon-location-batch",
         poll_interval: int | None = None,
+        max_in_flight: int = 3,
     ) -> dict:
-        jobs = self.submit_batch_chunks(
-            limit=limit, chunk_size=chunk_size, display_name=display_name
-        )
-        if not jobs:
-            return {"submitted": 0, "parsed": 0, "jobs": []}
-        completed = self.poll_batch_chunks(jobs, poll_interval=poll_interval)
-        parsed = self.parse_batch_chunks(completed)
-        return {
-            "submitted": len(jobs),
-            "parsed": parsed,
-            "jobs": [
+        """Submit and poll incrementally so progress survives restarts."""
+        from pokemon_card_localizer.pipeline.job_checkpoint import mark_phase_started
+
+        mark_phase_started("annotate")
+        all_jobs: list[dict] = []
+        total_parsed = 0
+
+        stale = self._recover_stale_batch_jobs()
+        if stale:
+            log_progress(f"Recovered {stale} stale batch job(s)")
+
+        # Resume any in-flight Gemini jobs from prior runs.
+        incomplete = self.store.get_incomplete_batch_jobs()
+        if incomplete:
+            log_progress(f"Resuming {len(incomplete)} in-flight batch jobs...")
+            resume_jobs = [
+                BatchChunkResult(
+                    job_name=row["job_ref"],
+                    card_ids=row["metadata"].get("card_ids", []),
+                    jsonl_path=row["metadata"].get("jsonl_path", ""),
+                    state=row["status"],
+                )
+                for row in incomplete
+            ]
+            completed = self.poll_batch_chunks(resume_jobs, poll_interval=poll_interval)
+            chunk_parsed = sum(job.parsed for job in completed)
+            total_parsed += chunk_parsed
+            all_jobs.extend(
                 {
                     "job_name": j.job_name,
                     "state": j.state,
@@ -298,5 +410,53 @@ class VisionAgent:
                     "parsed": j.parsed,
                 }
                 for j in completed
-            ],
+            )
+            log_progress(f"Resumed jobs parsed {chunk_parsed} cards (total {total_parsed})")
+
+        size = chunk_size or BATCH_CHUNK_SIZE
+        round_num = 0
+        while True:
+            pending_count = len(self.store.get_cards_pending_annotation())
+            if pending_count == 0:
+                break
+
+            round_num += 1
+            log_progress(
+                f"Annotation round {round_num}: {pending_count} cards pending, "
+                f"submitting up to {max_in_flight} chunks of {size}..."
+            )
+            submitted = self.submit_batch_chunks(
+                chunk_size=size,
+                display_name=f"{display_name}-r{round_num}",
+                max_chunks=max_in_flight,
+            )
+            if not submitted:
+                log_progress("No chunks submitted; stopping.")
+                break
+
+            completed = self.poll_batch_chunks(submitted, poll_interval=poll_interval)
+            chunk_parsed = sum(job.parsed for job in completed)
+            total_parsed += chunk_parsed
+            all_jobs.extend(
+                {
+                    "job_name": j.job_name,
+                    "state": j.state,
+                    "cards": len(j.card_ids),
+                    "parsed": j.parsed,
+                }
+                for j in completed
+            )
+            log_progress(
+                f"Round {round_num} complete: parsed {chunk_parsed} this round, {total_parsed} total"
+            )
+            save_checkpoint(
+                annotate_round=round_num,
+                parsed_total=total_parsed,
+                pending_remaining=len(self.store.get_cards_pending_annotation()),
+            )
+
+        return {
+            "submitted": len(all_jobs),
+            "parsed": total_parsed,
+            "jobs": all_jobs,
         }

@@ -126,8 +126,10 @@ def export(
     """Export merged annotations dataset."""
     orch = _orchestrator()
     path = orch.run_export(fmt=fmt)
+    csv_path = orch.ctx.merge.export_catalog_csv()
     corrections = orch.ctx.merge.export_corrections()
     typer.echo(f"Exported: {path}")
+    typer.echo(f"Catalog CSV: {csv_path}")
     typer.echo(f"Merge corrections log: {corrections}")
     review = orch.ctx.merge.export_needs_review()
     typer.echo(f"Needs review: {review}")
@@ -172,7 +174,9 @@ def run(
         typer.echo(json.dumps(result, indent=2))
     orch.run_merge()
     path = orch.run_export()
+    csv_path = orch.ctx.merge.export_catalog_csv()
     typer.echo(f"Pipeline complete. Export: {path}")
+    typer.echo(f"Catalog CSV: {csv_path}")
 
 
 if __name__ == "__main__":

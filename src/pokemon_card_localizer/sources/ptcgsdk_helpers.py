@@ -11,10 +11,10 @@ def card_to_dict(card: Card) -> dict[str, Any]:
     return json.loads(json.dumps(card, default=lambda o: o.__dict__))
 
 
-def card_from_sdk(card: Card, image_path: str | None = None) -> "CardRecord":
+def card_from_sdk(card: Card | dict[str, Any], image_path: str | None = None) -> "CardRecord":
     from pokemon_card_localizer.models import CardRecord, CardStatus
 
-    data = card_to_dict(card)
+    data = card if isinstance(card, dict) else card_to_dict(card)
     set_data = data.get("set") or {}
     images = data.get("images") or {}
     return CardRecord(
