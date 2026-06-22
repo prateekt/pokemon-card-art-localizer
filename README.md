@@ -12,10 +12,21 @@
 
 **Latest full-catalog run:** 20,301 cards exported · 70% mappable · mean confidence 0.87
 
+### Download dataset (v1.0.0)
+
+| File | Rows | Link |
+|------|------|------|
+| **Full catalog CSV** | 20,301 | [pokemon_card_locations.csv](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/pokemon_card_locations.csv) |
+| **Map-ready CSV** | 14,202 | [pokemon_card_locations_map_ready.csv](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/pokemon_card_locations_map_ready.csv) |
+| **Run report** | — | [full_catalog_report.json](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/full_catalog_report.json) |
+
+All assets: [Release v1.0.0](https://github.com/prateekt/pokemon-card-art-localizer/releases/tag/v1.0.0)
+
 ---
 
 ## Table of contents
 
+- [Download dataset](#download-dataset-v100)
 - [Who this is for](#who-this-is-for)
 - [Quick start](#quick-start)
 - [Choose your path](#choose-your-path)
@@ -35,8 +46,8 @@
 
 | You want to… | Start here |
 |--------------|------------|
-| **Explore the dataset** | Open `data/output/pokemon_card_locations.csv` |
-| **Plot cards on a map** | Use `data/output/pokemon_card_locations_map_ready.csv` (mappable rows only) |
+| **Download the dataset** | [pokemon_card_locations.csv](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/pokemon_card_locations.csv) (no install required) |
+| **Plot cards on a map** | [map-ready CSV](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/pokemon_card_locations_map_ready.csv) |
 | **Run one set as a test** | [Pilot path](#pilot-one-set-~30-min) |
 | **Build the full English catalog** | [Full catalog path](#full-catalog-~8-hours) |
 | **Tune prompts before scaling** | `pokemon-localizer annotate --pilot 50` |
@@ -114,12 +125,12 @@ pokemon-localizer annotate --resume   # poll in-flight Gemini jobs only
 
 ## Outputs
 
-After a successful run, your deliverables live in `data/output/`:
+After a successful run, your deliverables live in `data/output/` (or download the [published v1.0.0 release](https://github.com/prateekt/pokemon-card-art-localizer/releases/tag/v1.0.0)):
 
 | File | Rows | Use when |
 |------|------|----------|
-| **`pokemon_card_locations.csv`** | ~20,301 | Full human-readable catalog — spreadsheets, notebooks, sharing |
-| **`pokemon_card_locations_map_ready.csv`** | ~14,202 | Cards with coordinates — drop into a map viz |
+| **[pokemon_card_locations.csv](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/pokemon_card_locations.csv)** | ~20,301 | Full human-readable catalog — spreadsheets, notebooks, sharing |
+| **[pokemon_card_locations_map_ready.csv](https://github.com/prateekt/pokemon-card-art-localizer/releases/download/v1.0.0/pokemon_card_locations_map_ready.csv)** | ~14,202 | Cards with coordinates — drop into a map viz |
 | `annotations.parquet` | ~20,301 | Programmatic access, pandas, DuckDB |
 | `map_ready.parquet` | ~14,202 | Same as map CSV, columnar |
 | `merge_corrections.csv` | varies | Cards where merge logic promoted generic → named |
